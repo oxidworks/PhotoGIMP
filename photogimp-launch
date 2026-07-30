@@ -35,15 +35,38 @@ PAYLOAD_DIR="$PHOTOGIMP_HOME/payload"
 # Also sourced by install.sh, so the installer and the launcher can never
 # disagree about which GIMP or which configuration directory is in play.
 
+# Echoes the GIMP binaries on $PATH, one per line, unversioned name first.
+#
+# Pass a prefix to find a different family, e.g. gimp_binaries_on_path gimp-console.
+#
+# No hardcoded version numbers. A list like "gimp gimp-3.2 gimp-3.0" has to be
+# edited for every GIMP release, which is the same class of problem this script
+# exists to fix, and it still misses anyone on a version nobody thought of.
+# Matching gimp and gimp-<digits>* covers plain installs and the versioned-only
+# binaries some RPM-based distros and custom builds ship, without naming any
+# version. gimptool, gimp-console and gimp-script-fu-interpreter do not match.
+gimp_binaries_on_path() {
+    local prefix="${1:-gimp}"
+    (
+        IFS=:
+        for dir in $PATH; do
+            [ -d "$dir" ] || continue
+            for f in "$dir/$prefix" "$dir/$prefix"-[0-9]*; do
+                if [ -f "$f" ] && [ -x "$f" ]; then
+                    printf '%s\n' "${f##*/}"
+                fi
+            done
+        done
+    ) | sort -u
+    return 0
+}
+
 # Echoes "native" or "flatpak". Echoes nothing if GIMP was not found.
 detect_gimp_flavor() {
-    local cmd
-    for cmd in gimp gimp-3 gimp-3.2 gimp-3.0; do
-        if command -v "$cmd" >/dev/null; then
-            echo "native"
-            return 0
-        fi
-    done
+    if [ -n "$(gimp_binaries_on_path)" ]; then
+        echo "native"
+        return 0
+    fi
     if command -v flatpak >/dev/null && flatpak info org.gimp.GIMP >/dev/null 2>&1; then
         echo "flatpak"
     fi
@@ -56,8 +79,7 @@ detect_gimp_version() {
 
     case "$flavor" in
         native)
-            for cmd in gimp gimp-3 gimp-3.2 gimp-3.0; do
-                command -v "$cmd" >/dev/null || continue
+            for cmd in $(gimp_binaries_on_path); do
                 version=$("$cmd" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
                 [ -n "$version" ] && break
             done
@@ -142,7 +164,7 @@ detect_gimp_config_dir() {
 # user's brushes, plug-ins and settings over from the previous version. That
 # must not be hand-rolled. Takes about 8 seconds, once per GIMP minor version.
 bootstrap_config_dir() {
-    local flavor="$1" run=""
+    local flavor="$1" run="" cmd
 
     command -v timeout >/dev/null && run="timeout 300"
 
@@ -150,8 +172,13 @@ bootstrap_config_dir() {
         native)
             # NB: `-b '(gimp-quit 0)'` does NOT exit -- GIMP stays alive as a
             # background process and hangs the launch. --quit is the right flag.
-            $run gimp-console -i -d -f --no-splash --quit >/dev/null 2>&1 ||
-                $run gimp -i -d -f --no-splash --quit >/dev/null 2>&1 || true
+            # Prefer gimp-console; fall back to the GUI binary, which still does
+            # the user-install with --no-interface.
+            for cmd in $(gimp_binaries_on_path gimp-console) $(gimp_binaries_on_path); do
+                if $run "$cmd" -i -d -f --no-splash --quit >/dev/null 2>&1; then
+                    break
+                fi
+            done
             ;;
         flatpak)
             $run flatpak run --command=gimp-console org.gimp.GIMP \
@@ -202,8 +229,8 @@ exec_gimp() {
 
     case "$flavor" in
         native)
-            for cmd in gimp gimp-3 gimp-3.2 gimp-3.0; do
-                command -v "$cmd" >/dev/null && exec "$cmd" "$@"
+            for cmd in $(gimp_binaries_on_path); do
+                exec "$cmd" "$@"
             done
             ;;
         flatpak)
