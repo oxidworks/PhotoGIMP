@@ -7,116 +7,35 @@ set -eu
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CONFIG_SRC="$SCRIPT_DIR/.config/GIMP/3.0"
 
-# --- Detect GIMP ---
+PHOTOGIMP_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/photogimp"
+LAUNCHER="$PHOTOGIMP_HOME/photogimp-launch"
 
-# Echoes "native" or "flatpak". Echoes nothing if GIMP was not found.
-detect_gimp_flavor() {
-    local cmd
-    for cmd in gimp gimp-3 gimp-3.2 gimp-3.0; do
-        if command -v "$cmd" >/dev/null; then
-            echo "native"
-            return 0
-        fi
-    done
-    if command -v flatpak >/dev/null && flatpak info org.gimp.GIMP >/dev/null 2>&1; then
-        echo "flatpak"
-    fi
-    return 0
-}
-
-# Echoes the installed GIMP version as major.minor, e.g. "3.2".
-detect_gimp_version() {
-    local flavor="$1" cmd version=""
-
-    case "$flavor" in
-        native)
-            for cmd in gimp gimp-3 gimp-3.2 gimp-3.0; do
-                command -v "$cmd" >/dev/null || continue
-                version=$("$cmd" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
-                [ -n "$version" ] && break
-            done
-            ;;
-        flatpak)
-            # `flatpak info` answers in milliseconds. `flatpak run ... --version`
-            # starts the whole sandbox, which takes seconds -- too slow to be
-            # worth it here, and far too slow once this runs on every launch.
-            version=$(flatpak info org.gimp.GIMP 2>/dev/null |
-                sed -n 's/^[[:space:]]*Version:[[:space:]]*//p' | head -1 || true)
-            version=$(echo "$version" | grep -oE '^[0-9]+\.[0-9]+' || true)
-            ;;
-    esac
-
-    [ -n "$version" ] && echo "$version"
-    return 0
-}
-
-# Echoes the highest-numbered GIMP config directory that already exists.
-#
-# Compares directory NAMES, not full paths. Sorting full paths on "." ranks
-# them by the leading path components (which also contain dots), so
-# ~/.config/GIMP/3.10 sorts below ~/.config/GIMP/3.2.
-newest_existing_config_dir() {
-    local base="$1" d name
-    [ -d "$base" ] || return 0
-    for d in "$base"/*/; do
-        [ -d "$d" ] || continue
-        name=${d%/}
-        name=${name##*/}
-        case "$name" in
-            [0-9]*.[0-9]*) echo "$name" ;;
-        esac
-    done | sort -t. -k1,1n -k2,2n | tail -1
-    return 0
-}
-
-# Echoes the config directory the installed GIMP will actually use.
-#
-# Note there is no Flatpak-specific path here. GIMP 3's Flatpak does NOT keep
-# its configuration in ~/.var/app/org.gimp.GIMP/config: the manifest grants
-# --filesystem=xdg-config/GIMP:create and GIMP reads the host directory. That
-# directory does get created and stays empty, so testing it with -d and
-# preferring it sends the whole install somewhere GIMP never reads.
-#
-# Confirm on any machine with:
-#   flatpak run --command=gimp-console org.gimp.GIMP -i --verbose --quit | grep gimprc
-detect_gimp_config_dir() {
-    local config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
-    local flavor version newest
-
-    # Ask GIMP which version it is. This is the only answer that stays correct
-    # right after an update, when the new config directory does not exist yet.
-    flavor=$(detect_gimp_flavor)
-    if [ -n "$flavor" ]; then
-        version=$(detect_gimp_version "$flavor")
-        if [ -n "$version" ]; then
-            echo "$config_home/GIMP/$version"
-            return 0
-        fi
-    fi
-
-    # Fall back to whatever GIMP has already created.
-    newest=$(newest_existing_config_dir "$config_home/GIMP")
-    if [ -n "$newest" ]; then
-        echo "$config_home/GIMP/$newest"
-        return 0
-    fi
-
-    echo "$config_home/GIMP/3.0"
-    return 0
-}
+# GIMP detection lives in photogimp-launch, which needs it at every launch.
+# Sourcing it here keeps the installer and the launcher from ever disagreeing
+# about which GIMP, and which config directory, is in play.
+PHOTOGIMP_SOURCE_ONLY=1
+# shellcheck source=photogimp-launch
+. "$SCRIPT_DIR/photogimp-launch"
 
 # --- Main ---
 
 echo "PhotoGIMP Installer"
 echo "==================="
 
-# Check that GIMP has been run at least once
 GIMP_CONFIG=$(detect_gimp_config_dir)
 echo "GIMP config directory: $GIMP_CONFIG"
 
+# GIMP has never run for this version, so the directory does not exist yet.
+# Let GIMP create it -- that also runs GIMP's own migration from the previous
+# version, which is what carries the user's brushes and plug-ins across.
+if [ ! -d "$GIMP_CONFIG" ]; then
+    echo "Config directory does not exist yet; asking GIMP to create it..."
+    bootstrap_config_dir "$(detect_gimp_flavor)"
+fi
+
 if [ ! -d "$GIMP_CONFIG" ]; then
     echo ""
-    echo "Config directory does not exist yet."
+    echo "Could not create the config directory."
     echo "Please start GIMP once, close it, then run this script again."
     exit 1
 fi
@@ -130,27 +49,45 @@ cp -a "$GIMP_CONFIG" "$BACKUP"
 echo "Installing PhotoGIMP config..."
 cp -a "$CONFIG_SRC"/. "$GIMP_CONFIG"/
 
+# Keep a copy of the payload and the launcher outside the extracted download,
+# which the user is free to delete. The launcher restores from this copy after
+# a GIMP update.
+echo "Installing launcher..."
+mkdir -p "$PHOTOGIMP_HOME"
+rm -rf "$PHOTOGIMP_HOME/payload"
+mkdir -p "$PHOTOGIMP_HOME/payload"
+cp -a "$CONFIG_SRC"/. "$PHOTOGIMP_HOME/payload"/
+cp -a "$SCRIPT_DIR/photogimp-launch" "$LAUNCHER"
+chmod 0755 "$LAUNCHER"
+
 # Install desktop file
 DESKTOP_SRC="$SCRIPT_DIR/.local/share/applications/org.gimp.GIMP.desktop"
 DESKTOP_DST="$HOME/.local/share/applications/org.gimp.GIMP.desktop"
 
 if [ -f "$DESKTOP_SRC" ]; then
     mkdir -p "$(dirname "$DESKTOP_DST")"
-    # GIMP's window class is plain "gimp" -- it is not version-suffixed, on
-    # 3.0 or 3.2. GIMP's own desktop entry ships StartupWMClass=gimp; check
-    # with `xprop WM_CLASS` on a GIMP window. Deriving "gimp-3.2" from the
-    # version leaves the taskbar grouping just as broken as "gimp-3.0" did.
-    sed 's/^StartupWMClass=.*/StartupWMClass=gimp/' \
+    # Exec points at the launcher so PhotoGIMP is re-applied after a GIMP
+    # update. Same filename as GIMP's own entry, so this shadows it, which
+    # means "Open with GIMP" from a file manager goes through it too.
+    #
+    # GIMP's window class is plain "gimp" -- it is not version-suffixed, on 3.0
+    # or 3.2. GIMP's own desktop entry ships StartupWMClass=gimp; check with
+    # `xprop WM_CLASS` on a GIMP window. Deriving "gimp-3.2" from the version
+    # leaves taskbar grouping just as broken as "gimp-3.0" did.
+    sed -e "s|^Exec=.*|Exec=$LAUNCHER %U|" \
+        -e 's|^StartupWMClass=.*|StartupWMClass=gimp|' \
         "$DESKTOP_SRC" > "$DESKTOP_DST"
     echo "Desktop file installed."
 fi
 
 # Install icons
 if [ -d "$SCRIPT_DIR/.local/share/icons" ]; then
+    mkdir -p "$HOME/.local/share/icons"
     cp -a "$SCRIPT_DIR/.local/share/icons"/. "$HOME/.local/share/icons"/
     echo "Icons installed."
 fi
 
 echo ""
-echo "Done! Start GIMP to use PhotoGIMP."
+echo "Done! Start PhotoGIMP from your applications menu."
+echo "PhotoGIMP re-applies itself after a GIMP update; there is nothing to re-run."
 echo "To restore your previous settings: cp -a '$BACKUP'/. '$GIMP_CONFIG'/"

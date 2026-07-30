@@ -1,0 +1,235 @@
+#!/bin/bash
+# PhotoGIMP launcher
+#
+# Starts GIMP, first putting back any PhotoGIMP files that a GIMP update
+# dropped. Installed as the Exec of PhotoGIMP's desktop entry.
+#
+# Why this is needed: GIMP keeps per-user configuration in a directory named
+# after its minor version and creates a fresh one on every minor update,
+# migrating the old one across. That migration deliberately skips some things --
+# tool-options/ among them, which is 18 of PhotoGIMP's files. See
+# user_install_migrate_files() in app/core/gimp-user-install.c: the directories
+# skipped unconditionally are tmp, tool-options and themes.
+#
+# So without something running at update time, PhotoGIMP silently loses its tool
+# defaults on every GIMP minor release, even after a correct install.
+#
+# This only ever copies files that are ABSENT from the config directory. It
+# never overwrites and never deletes, so GIMP's own settings, the user's edits
+# and anything migration did carry across are all left alone. Deriving the work
+# from what is missing, rather than from a copy of GIMP's skip list, means it
+# keeps working if GIMP changes what it drops.
+#
+# There is no background process. This runs when the user starts PhotoGIMP,
+# then execs GIMP, replacing itself.
+
+# Deliberately no `set -e`: a problem while restoring configuration must never
+# stop GIMP from starting. Every step below degrades to "launch GIMP anyway".
+set -u
+
+PHOTOGIMP_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/photogimp"
+PAYLOAD_DIR="$PHOTOGIMP_HOME/payload"
+
+# --- Detect GIMP ---
+#
+# Also sourced by install.sh, so the installer and the launcher can never
+# disagree about which GIMP or which configuration directory is in play.
+
+# Echoes "native" or "flatpak". Echoes nothing if GIMP was not found.
+detect_gimp_flavor() {
+    local cmd
+    for cmd in gimp gimp-3 gimp-3.2 gimp-3.0; do
+        if command -v "$cmd" >/dev/null; then
+            echo "native"
+            return 0
+        fi
+    done
+    if command -v flatpak >/dev/null && flatpak info org.gimp.GIMP >/dev/null 2>&1; then
+        echo "flatpak"
+    fi
+    return 0
+}
+
+# Echoes the installed GIMP version as major.minor, e.g. "3.2".
+detect_gimp_version() {
+    local flavor="$1" cmd version=""
+
+    case "$flavor" in
+        native)
+            for cmd in gimp gimp-3 gimp-3.2 gimp-3.0; do
+                command -v "$cmd" >/dev/null || continue
+                version=$("$cmd" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
+                [ -n "$version" ] && break
+            done
+            ;;
+        flatpak)
+            # `flatpak info` answers in milliseconds. `flatpak run ... --version`
+            # starts the whole sandbox, which takes seconds -- far too slow for
+            # something that runs on every launch.
+            version=$(flatpak info org.gimp.GIMP 2>/dev/null |
+                sed -n 's/^[[:space:]]*Version:[[:space:]]*//p' | head -1 || true)
+            version=$(echo "$version" | grep -oE '^[0-9]+\.[0-9]+' || true)
+            ;;
+    esac
+
+    [ -n "$version" ] && echo "$version"
+    return 0
+}
+
+# Echoes the highest-numbered GIMP config directory that already exists.
+#
+# Compares directory NAMES, not full paths. Sorting full paths on "." ranks
+# them by the leading path components (which also contain dots), so
+# ~/.config/GIMP/3.10 sorts below ~/.config/GIMP/3.2.
+# Must match <digits>.<digits> exactly. A loose glob would also match the
+# installer's own "3.2.backup-20260730-021432" directories, which sit in the
+# same parent and would then be picked as the newest version.
+newest_existing_config_dir() {
+    local base="$1" d name
+    [ -d "$base" ] || return 0
+    for d in "$base"/*/; do
+        [ -d "$d" ] || continue
+        name=${d%/}
+        name=${name##*/}
+        if printf '%s\n' "$name" | grep -qE '^[0-9]+\.[0-9]+$'; then
+            printf '%s\n' "$name"
+        fi
+    done | sort -t. -k1,1n -k2,2n | tail -1
+    return 0
+}
+
+# Echoes the config directory the installed GIMP will actually use.
+#
+# Note there is no Flatpak-specific path here. GIMP 3's Flatpak does NOT keep
+# its configuration in ~/.var/app/org.gimp.GIMP/config: the manifest grants
+# --filesystem=xdg-config/GIMP:create and GIMP reads the host directory. That
+# directory does get created and stays empty, so testing it with -d and
+# preferring it sends the whole install somewhere GIMP never reads.
+#
+# Confirm on any machine with:
+#   flatpak run --command=gimp-console org.gimp.GIMP -i --verbose --quit | grep gimprc
+detect_gimp_config_dir() {
+    local config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+    local flavor version newest
+
+    # Ask GIMP which version it is. This is the only answer that stays correct
+    # right after an update, when the new config directory does not exist yet.
+    flavor=$(detect_gimp_flavor)
+    if [ -n "$flavor" ]; then
+        version=$(detect_gimp_version "$flavor")
+        if [ -n "$version" ]; then
+            echo "$config_home/GIMP/$version"
+            return 0
+        fi
+    fi
+
+    # Fall back to whatever GIMP has already created.
+    newest=$(newest_existing_config_dir "$config_home/GIMP")
+    if [ -n "$newest" ]; then
+        echo "$config_home/GIMP/$newest"
+        return 0
+    fi
+
+    echo "$config_home/GIMP/3.0"
+    return 0
+}
+
+# --- Re-apply after a GIMP update ---
+
+# Have GIMP itself create the config directory for a version it has never run.
+#
+# GIMP does its own user-install and migration here, which is what carries the
+# user's brushes, plug-ins and settings over from the previous version. That
+# must not be hand-rolled. Takes about 8 seconds, once per GIMP minor version.
+bootstrap_config_dir() {
+    local flavor="$1" run=""
+
+    command -v timeout >/dev/null && run="timeout 300"
+
+    case "$flavor" in
+        native)
+            # NB: `-b '(gimp-quit 0)'` does NOT exit -- GIMP stays alive as a
+            # background process and hangs the launch. --quit is the right flag.
+            $run gimp-console -i -d -f --no-splash --quit >/dev/null 2>&1 ||
+                $run gimp -i -d -f --no-splash --quit >/dev/null 2>&1 || true
+            ;;
+        flatpak)
+            $run flatpak run --command=gimp-console org.gimp.GIMP \
+                -i -d -f --no-splash --quit >/dev/null 2>&1 || true
+            ;;
+    esac
+    return 0
+}
+
+# Copy payload files that are absent from the config directory. Nothing else.
+restore_missing_files() {
+    local target="$1" rel
+
+    [ -d "$PAYLOAD_DIR" ] || return 0
+    [ -d "$target" ] || return 0
+
+    ( cd "$PAYLOAD_DIR" && find . -type f ) | while IFS= read -r rel; do
+        rel=${rel#./}
+        [ -n "$rel" ] || continue
+        [ -e "$target/$rel" ] && continue
+        mkdir -p "$target/$(dirname "$rel")" 2>/dev/null
+        cp -p "$PAYLOAD_DIR/$rel" "$target/$rel" 2>/dev/null || true
+    done
+    return 0
+}
+
+reapply_if_needed() {
+    local flavor target
+
+    flavor=$(detect_gimp_flavor)
+    [ -n "$flavor" ] || return 0
+
+    target=$(detect_gimp_config_dir)
+
+    # A directory that does not exist means GIMP has just been updated (or has
+    # never run). Let GIMP build and migrate it, then fill in what it dropped.
+    [ -d "$target" ] || bootstrap_config_dir "$flavor"
+
+    restore_missing_files "$target"
+    return 0
+}
+
+# --- Launch ---
+
+exec_gimp() {
+    local flavor cmd
+    flavor=$(detect_gimp_flavor)
+
+    case "$flavor" in
+        native)
+            for cmd in gimp gimp-3 gimp-3.2 gimp-3.0; do
+                command -v "$cmd" >/dev/null && exec "$cmd" "$@"
+            done
+            ;;
+        flatpak)
+            # No --command: the Flatpak's default gimp binary is used, whatever
+            # version it happens to be. --file-forwarding with the @@u markers
+            # lets the sandbox see files passed in by the file manager.
+            if [ "$#" -eq 0 ]; then
+                exec flatpak run org.gimp.GIMP
+            fi
+            exec flatpak run --file-forwarding org.gimp.GIMP @@u "$@" @@
+            ;;
+    esac
+
+    echo "photogimp: no GIMP installation found." >&2
+    exit 1
+}
+
+main() {
+    reapply_if_needed
+    exec_gimp "$@"
+}
+
+# install.sh sources this file to reuse the detection functions above. Only run
+# as a launcher when executed directly.
+if [ "${PHOTOGIMP_SOURCE_ONLY:-0}" = "1" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+main "$@"
